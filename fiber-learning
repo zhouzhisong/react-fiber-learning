@@ -1,0 +1,385 @@
+ React Fiber 深度解析
+
+  目录
+
+  1. 为什么需要 Fiber (#1-为什么需要-fiber)
+  2. Fiber 的数据结构 (#2-fiber-的数据结构)
+  3. 双缓存机制 (#3-双缓存机制)
+  4. 渲染两阶段 (#4-渲染两阶段)
+  5. 时间切片与调度 (#5-时间切片与调度)
+  6. 优先级模型 Lane (#6-优先级模型-lane)
+  7. Hooks 原理 (#7-hooks-原理)
+  8. Concurrent 模式 (#8-concurrent-模式)
+  9. React18 自动批处理 (#9-react18-自动批处理)
+  10. 面试高频追问 (#10-面试高频追问)
+
+  ---
+  1. 为什么需要 Fiber
+
+  老架构的问题
+
+  React16 之前使用 Stack Reconciler，递归遍历虚拟 DOM 树进行 diff。
+
+  递归调用栈：
+  App → Header → Nav → Item → ...
+
+  递归一旦开始就无法中断，遇到组件树很深的场景，JS 线程会长时间占用主线程。
+
+  浏览器的渲染和 JS 执行共用一个线程，JS 不让出，浏览器就无法响应用户操作，表现为：
+  - 动画卡顿
+  - 输入延迟
+  - 页面无响应
+
+  Fiber 的解法
+
+  把递归改成可中断的循环，每处理完一个 Fiber 节点就检查一次：
+
+  ▎ 当前帧还有剩余时间吗？有就继续，没有就暂停，把线程还给浏览器。
+
+  这是 Fiber 整个设计的出发点，后续所有机制都建立在"可中断"这个基础上。
+
+  ---
+  2. Fiber 的数据结构
+
+  每个 React 元素对应一个 Fiber 节点，本质是一个普通 JS 对象：
+
+  {
+    // 节点类型
+    tag: WorkTag,           // 函数组件、类组件、原生DOM等
+    type: 'div' | Function, // 对应的组件类型
+    key: null | string,
+
+    // 链表指针（核心）
+    child: Fiber | null,    // 第一个子节点
+    sibling: Fiber | null,  // 下一个兄弟节点
+    return: Fiber | null,   // 父节点
+
+    // 状态
+    pendingProps: any,      // 本次渲染的新 props
+    memoizedProps: any,     // 上次渲染的 props
+    memoizedState: any,     // 当前 state（Hooks 链表挂在这里）
+    updateQueue: any,       // 待处理的更新队列
+
+    // 副作用
+    flags: Flags,           // 标记：需要插入/更新/删除
+    subtreeFlags: Flags,    // 子树的副作用标记（React18 优化）
+    deletions: Array | null,// 需要删除的子节点
+
+    // 调度
+    lanes: Lanes,           // 当前节点的优先级
+    childLanes: Lanes,      // 子树的优先级
+
+    // 双缓存
+    alternate: Fiber | null // 指向另一棵树的对应节点
+  }
+
+  为什么用链表而不是数组/树
+
+  链表的优势在于中断后可以恢复。只需要保存当前处理到的 Fiber 节点引用，下次直接从这个节点继续，不需要重新遍历。
+
+  ---
+  3. 双缓存机制
+
+  React 内部同时维护两棵 Fiber 树：
+
+  current tree          workInProgress tree
+  （当前页面）            （内存中计算）
+
+      App                     App
+     /   \                   /   \
+  Header  Main    ←→     Header  Main
+    |                      |
+   Nav                    Nav
+
+  - current：对应用户当前看到的页面
+  - workInProgress：正在计算的新状态，每个节点通过 alternate 指向 current 中的对应节点
+
+  更新完成后，FiberRoot.current 指针直接切换到 workInProgress 树，原来的 current 树变成下次更新的 workInProgress。
+
+  这样设计的好处
+
+  1. 不会出现中间状态：用户看到的始终是完整的 current 树
+  2. 节点复用：两棵树互相复用对方的节点，减少内存分配
+  3. 可以随时丢弃：workInProgress 计算到一半被高优先级任务打断，直接丢弃重来，current 树不受影响
+
+  ---
+  4. 渲染两阶段
+
+  render 阶段（Reconciliation，可中断）
+
+  从根节点开始，深度优先遍历 Fiber 树，对每个节点执行：
+
+  beginWork  → 处理当前节点，创建/复用子 Fiber，进行 diff
+      ↓
+  completeWork → 节点处理完成，收集副作用，向上归并
+
+  遍历顺序：
+
+        1(beginWork)
+       / \
+      2   5
+     / \
+    3   4
+
+  实际执行顺序：
+  beginWork: 1 → 2 → 3
+  completeWork: 3 → 4 → 2 → 5 → 1
+
+  这个阶段只做计算，不碰真实 DOM，所以可以随时中断。
+
+  commit 阶段（不可中断）
+
+  render 阶段结束后，React 拿到一棵打好标记的 workInProgress 树，进入 commit 阶段，分三个子阶段：
+
+  ┌─────────────────┬──────────────────────────────────────────────┐
+  │     子阶段      │                   执行内容                   │
+  ├─────────────────┼──────────────────────────────────────────────┤
+  │ Before mutation │ 执行 getSnapshotBeforeUpdate，调度 useEffect │
+  ├─────────────────┼──────────────────────────────────────────────┤
+  │ Mutation        │ 操作真实 DOM（插入、更新、删除）             │
+  ├─────────────────┼──────────────────────────────────────────────┤
+  │ Layout          │ 执行 useLayoutEffect，更新 ref               │
+  └─────────────────┴──────────────────────────────────────────────┘
+
+  commit 阶段同步执行，不可中断，因为 DOM 操作必须保证一致性。
+
+  useEffect vs useLayoutEffect 的区别本质
+
+  - useLayoutEffect：在 commit 的 Layout 子阶段同步执行，此时 DOM 已更新但浏览器还没绘制
+  - useEffect：在 commit 结束、浏览器绘制之后异步执行
+
+  所以 useLayoutEffect 里可以同步读取 DOM 尺寸，useEffect 里读到的是绘制后的值。
+
+  ---
+  5. 时间切片与调度
+
+  时间切片
+
+  Fiber 通过 MessageChannel（而不是 setTimeout）实现时间切片：
+
+  // 伪代码，简化版
+  function workLoop() {
+    while (nextUnitOfWork && !shouldYield()) {
+      nextUnitOfWork = performUnitOfWork(nextUnitOfWork)
+    }
+
+    if (nextUnitOfWork) {
+      // 还有工作没做完，调度下一帧继续
+      scheduleCallback(workLoop)
+    }
+  }
+
+  function shouldYield() {
+    return getCurrentTime() >= deadline // 默认每帧 5ms
+  }
+
+  每次最多执行 5ms，超时就让出线程，等下一个宏任务再继续。
+
+  为什么用 MessageChannel 而不是 setTimeout
+
+  setTimeout 最小延迟约 4ms，且在嵌套调用时会被强制延迟。MessageChannel 的回调在宏任务队列中执行，延迟更低更稳定。
+
+  ---
+  6. 优先级模型 Lane
+
+  React18 使用 Lane 模型表示优先级，本质是二进制位掩码：
+
+  const SyncLane            = 0b0000000000000000000000000000001  // 最高
+  const InputContinuousLane = 0b0000000000000000000000000000100
+  const DefaultLane         = 0b0000000000000000000000000010000
+  const TransitionLane      = 0b0000000000000000000001000000000
+  const IdleLane            = 0b0100000000000000000000000000000  // 最低
+
+  用位运算可以高效地合并、比较、提取优先级：
+
+  // 判断是否包含某个优先级
+  function includesSomeLane(a, b) {
+    return (a & b) !== 0
+  }
+
+  // 合并多个优先级
+  function mergeLanes(a, b) {
+    return a | b
+  }
+
+  Lane 解决了什么问题
+
+  老版本用 expirationTime 数字表示优先级，无法表达"同一批次"的概念。Lane 用位掩码可以把多个更新归到同一个 lane，批量处理。
+
+  ---
+  7. Hooks 原理
+
+  存储结构
+
+  Hooks 的状态存储在 Fiber 节点的 memoizedState 上，是一个单向链表：
+
+  Fiber.memoizedState
+        ↓
+    Hook1 → Hook2 → Hook3 → null
+    (useState) (useEffect) (useRef)
+
+  每个 Hook 节点：
+
+  {
+    memoizedState: any,   // 当前值
+    baseState: any,
+    queue: UpdateQueue,   // 更新队列
+    next: Hook | null     // 下一个 Hook
+  }
+
+  为什么不能在条件语句里写 Hook
+
+  React 通过顺序来对应每次渲染时的 Hook 和上次的状态。
+
+  // 第一次渲染
+  useState(0)    // Hook1 → memoizedState: 0
+  useEffect(...) // Hook2
+  useRef(null)   // Hook3
+
+  // 如果加了条件，某次渲染跳过了 Hook1
+  useEffect(...) // 本来是 Hook2，现在读到了 Hook1 的状态 → 错误
+  useRef(null)   // 本来是 Hook3，现在读到了 Hook2 的状态 → 错误
+
+  顺序错位，所有后续 Hook 都拿到错误的值。
+
+  useState 的更新流程
+
+  调用 setState(newValue)
+        ↓
+  创建 Update 对象，加入 Hook 的 updateQueue
+        ↓
+  调度一次重新渲染（根据当前优先级分配 Lane）
+        ↓
+  render 阶段重新执行函数组件
+        ↓
+  遍历 updateQueue，计算最新 state
+        ↓
+  返回新值，触发 commit
+
+  ---
+  8. Concurrent 模式
+
+  核心能力
+
+  基于 Fiber 可中断 + Lane 优先级，Concurrent 模式提供了三个关键能力：
+
+  1. 可中断渲染
+  高优先级更新（用户输入）可以打断低优先级更新（数据加载），先渲染高优先级的结果。
+
+  2. useTransition
+  把某个更新标记为低优先级的过渡更新，不阻塞用户交互：
+
+  const [isPending, startTransition] = useTransition()
+
+  // 搜索输入保持高优先级，列表更新降为低优先级
+  startTransition(() => {
+    setSearchResults(results)
+  })
+
+  3. useDeferredValue
+  类似防抖，但由 React 调度控制，不是固定延迟时间：
+
+  const deferredQuery = useDeferredValue(query)
+  // deferredQuery 会在空闲时才更新，不阻塞输入
+
+  Concurrent 模式的代价
+
+  - render 阶段可能执行多次（被打断后重新开始）
+  - 所以 render 阶段的生命周期/函数必须是纯函数、无副作用
+  - 这也是为什么 componentWillMount 等不安全生命周期被废弃
+
+  ---
+  9. React18 自动批处理
+
+  React17 的问题
+
+  // React17：setTimeout 里不会批处理，触发两次渲染
+  setTimeout(() => {
+    setCount(c => c + 1)  // 渲染一次
+    setFlag(f => !f)      // 再渲染一次
+  }, 1000)
+
+  // React17：事件处理函数里会批处理，只触发一次渲染
+  function handleClick() {
+    setCount(c => c + 1)
+    setFlag(f => !f)      // 合并，只渲染一次
+  }
+
+  React18 的改变
+
+  所有场景统一自动批处理，包括 setTimeout、Promise、原生事件监听器：
+
+  // React18：所有场景都只触发一次渲染
+  setTimeout(() => {
+    setCount(c => c + 1)
+    setFlag(f => !f)      // 合并，只渲染一次
+  }, 1000)
+
+  如果不想批处理
+
+  import { flushSync } from 'react-dom'
+
+  flushSync(() => setCount(c => c + 1))  // 立即渲染
+  flushSync(() => setFlag(f => !f))      // 再渲染一次
+
+  ---
+  10. 面试高频追问
+
+  Q：Fiber 和虚拟 DOM 是什么关系？
+
+  虚拟 DOM 是描述 UI 结构的 JS 对象，Fiber 是 React 内部用来处理虚拟 DOM 的工作单元。可以理解为：虚拟 DOM 是数据结构，Fiber 是处理这个数据结构的引擎。
+
+  ---
+  Q：React 的 diff 算法是怎么工作的？
+
+  React diff 基于三个假设（启发式算法）：
+  1. 不同类型的元素产生不同的树，直接替换不复用
+  2. 同层节点通过 key 来匹配复用
+  3. 开发者通过 key 暗示哪些子元素是稳定的
+
+  所以 diff 只比较同层节点，时间复杂度从 O(n³) 降到 O(n)。
+
+  ---
+  Q：key 的作用是什么，为什么不能用 index 做 key？
+
+  key 帮助 React 在 diff 时识别哪些节点是同一个元素，从而复用 Fiber 节点和 DOM。
+
+  用 index 做 key 的问题：列表顺序变化时（排序、头部插入），index 和元素的对应关系变了，React 会错误地复用节点，导致状态错乱或不必要的 DOM 操作。
+
+  ---
+  Q：为什么 React 要设计成单向数据流？
+
+  单向数据流让状态变化可预测：数据只从父组件流向子组件，出了问题只需要沿着数据流向上找，不会出现循环依赖。结合 Fiber 的调度机制，React 能精确知道哪个节点需要更新。
+
+  ---
+  Q：Concurrent 模式下 render 阶段会执行多次，有什么影响？
+
+  render 阶段（函数组件函数体、render 方法）可能因为被高优先级任务打断而重新执行。所以：
+  - 函数组件里不能有副作用（网络请求、修改全局变量等）
+  - 副作用必须放在 useEffect 里，它在 commit 阶段执行，只执行一次
+  - React18 的 StrictMode 在开发环境故意执行两次 render，就是为了帮你发现这类问题
+
+  ---
+  Q：setState 是同步还是异步的？
+
+  在 React 的调度机制下表现为"异步"（批处理后统一更新），但本质上 setState 本身是同步调用的，只是状态更新被 React 延迟到下一次渲染。
+
+  React18 之后，所有场景都是批处理，如果需要立即拿到更新后的值，用 flushSync 或者在 useEffect 里读取。
+
+  ---
+  总结
+
+  Stack Reconciler（递归，不可中断）
+          ↓ 问题：长任务阻塞主线程
+  Fiber 链表结构（可中断的工作单元）
+          ↓ 基础能力：暂停 / 恢复 / 丢弃
+  双缓存机制（current + workInProgress）
+          ↓ 保证：用户看到完整状态
+  render 阶段（可中断）+ commit 阶段（不可中断）
+          ↓ 分工：计算 vs 执行
+  Lane 优先级模型（位掩码）
+          ↓ 能力：不同更新分配不同优先级
+  Concurrent 模式（useTransition / useDeferredValue）
+          ↓ 体验：高优先级不被低优先级阻塞
+  React18 自动批处理
+          ↓ 优化：任何场景多次 setState 合并为一次渲染
